@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# mp3s-to-m4b — merge a folder of per-chapter MP3s into a single chapterized .m4b audiobook.
+#
+# Chapter titles are taken from each MP3's ID3 "title" tag (falling back to the
+# filename). Book-level metadata (title/author/year/etc.) comes from the first
+# MP3's tags. Cover art is auto-detected (first jpg/png in the folder) or can be
+# passed with -c.
+#
+# Requires: ffmpeg, ffprobe
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: mp3s-to-m4b [options] [directory]
+
+Merge all MP3s in a directory (default: current dir) into one .m4b with chapters.
+
+Options:
+  -o FILE     Output path (default: "<Book Title>.m4b" inside the directory)
+  -b BITRATE  AAC bitrate (default: 96k; use 64k for smaller files)
+  -c FILE     Cover image (default: first .jpg/.jpeg/.png found in the directory)
+  -t TITLE    Override book title (default: "album" tag of first MP3)
+  -a AUTHOR   Override author (default: "artist" tag of first MP3)
+  -n          Dry run: print detected chapters and metadata, don't encode
+  -h          Show this help
+EOF
+}
+
+BITRATE=96k COVER="" OUT="" TITLE="" AUTHOR="" DRYRUN=0
+while getopts "o:b:c:t:a:nh" opt; do
+  case $opt in
+    o) OUT=$OPTARG ;;
+    b) BITRATE=$OPTARG ;;
+    c) COVER=$OPTARG ;;
+    t) TITLE=$OPTARG ;;
+    a) AUTHOR=$OPTARG ;;
+    n) DRYRUN=1 ;;
+    h) usage; exit 0 ;;
+    *) usage >&2; exit 1 ;;
+  esac
+done
+shift $((OPTIND - 1))
+DIR=${1:-.}
+[ -d "$DIR" ] || { echo "error: not a directory: $DIR" >&2; exit 1; }
+command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null \
+  || { echo "error: ffmpeg/ffprobe not found" >&2; exit 1; }
+
+# Collect MP3s in natural sort order (handles 1,2,...,10 correctly).
+mapfile -t FILES < <(find "$DIR" -maxdepth 1 -iname '*.mp3' -printf '%f\n' | sort -V)
+[ ${#FILES[@]} -gt 0 ] || { echo "error: no MP3 files in $DIR" >&2; exit 1; }
+
+probe_tag() { # probe_tag <file> <tag>
+  ffprobe -v quiet -show_entries "format_tags=$2" -of default=nw=1:nk=1 "$1" | head -1
+}
+
+# Book-level metadata from the first file's tags.
+FIRST="$DIR/${FILES[0]}"
+[ -n "$TITLE" ]  || TITLE=$(probe_tag "$FIRST" album)
+[ -n "$AUTHOR" ] || AUTHOR=$(probe_tag "$FIRST" artist)
+[ -n "$TITLE" ]  || TITLE=$(basename "$(realpath "$DIR")")
+DATE=$(probe_tag "$FIRST" date)
+GENRE=$(probe_tag "$FIRST" genre); GENRE=${GENRE:-Audiobook}
+COMMENT=$(probe_tag "$FIRST" comment)
+COPYRIGHT=$(probe_tag "$FIRST" copyright)
+COMPOSER=$(probe_tag "$FIRST" composer)   # often the narrator/producer
+
+# Auto-detect cover art if not given.
+if [ -z "$COVER" ]; then
+  COVER=$(find "$DIR" -maxdepth 1 \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \) | sort | head -1 || true)
+fi
+
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+LIST="$TMP/list.txt" META="$TMP/meta.txt"
+
+esc_meta() { sed -e 's/\\/\\\\/g' -e 's/=/\\=/g' -e 's/;/\\;/g' -e 's/#/\\#/g' <<<"$1"; }
+
+{
+  echo ";FFMETADATA1"
+  echo "title=$(esc_meta "$TITLE")"
+  echo "album=$(esc_meta "$TITLE")"
+  echo "artist=$(esc_meta "$AUTHOR")"
+  echo "album_artist=$(esc_meta "$AUTHOR")"
+  echo "genre=$(esc_meta "$GENRE")"
+  echo "media_type=2"   # iTunes 'stik' = audiobook
+  [ -n "$DATE" ]      && echo "date=$(esc_meta "$DATE")"
+  [ -n "$COMMENT" ]   && echo "comment=$(esc_meta "$COMMENT")"
+  [ -n "$COPYRIGHT" ] && echo "copyright=$(esc_meta "$COPYRIGHT")"
+  [ -n "$COMPOSER" ]  && echo "composer=$(esc_meta "$COMPOSER")"
+} > "$META"
+
+# Build concat list + chapter entries.
+start_ms=0 i=0
+printf 'Chapters:\n'
+for f in "${FILES[@]}"; do
+  i=$((i + 1))
+  path="$DIR/$f"
+  # concat demuxer: single quotes in paths are escaped as '\''
+  printf "file '%s'\n" "$(realpath "$path" | sed "s/'/'\\\\''/g")" >> "$LIST"
+  dur=$(ffprobe -v quiet -show_entries format=duration -of default=nw=1:nk=1 "$path")
+  dur_ms=$(awk -v d="$dur" 'BEGIN{printf "%d", d*1000}')
+  ch_title=$(probe_tag "$path" title)
+  [ -n "$ch_title" ] || ch_title="Chapter $i"
+  end_ms=$((start_ms + dur_ms))
+  {
+    echo "[CHAPTER]"
+    echo "TIMEBASE=1/1000"
+    echo "START=$start_ms"
+    echo "END=$end_ms"
+    echo "title=$(esc_meta "$ch_title")"
+  } >> "$META"
+  printf '  %2d. %-55s %s\n' "$i" "$ch_title" \
+    "$(awk -v s="$dur" 'BEGIN{printf "%d:%02d:%02d", s/3600, (s%3600)/60, s%60}')"
+  start_ms=$end_ms
+done
+printf 'Total: %s   Title: %s   Author: %s\n' \
+  "$(awk -v ms="$start_ms" 'BEGIN{s=ms/1000; printf "%d:%02d:%02d", s/3600, (s%3600)/60, s%60}')" \
+  "$TITLE" "$AUTHOR"
+[ -n "$COVER" ] && echo "Cover: $COVER" || echo "Cover: (none found)"
+
+[ "$DRYRUN" -eq 1 ] && { echo "(dry run - not encoding)"; exit 0; }
+
+[ -n "$OUT" ] || OUT="$DIR/$(tr '/' '-' <<<"$TITLE").m4b"
+
+echo "Encoding -> $OUT (AAC $BITRATE)..."
+if [ -n "$COVER" ]; then
+  ffmpeg -hide_banner -loglevel error -stats -y \
+    -f concat -safe 0 -i "$LIST" -i "$COVER" -f ffmetadata -i "$META" \
+    -map 0:a -map 1:v -map_metadata 2 -map_chapters 2 \
+    -c:a aac -b:a "$BITRATE" -c:v copy -disposition:v:0 attached_pic \
+    -movflags +faststart -f mp4 "$OUT"
+else
+  ffmpeg -hide_banner -loglevel error -stats -y \
+    -f concat -safe 0 -i "$LIST" -f ffmetadata -i "$META" \
+    -map 0:a -map_metadata 1 -map_chapters 1 \
+    -c:a aac -b:a "$BITRATE" \
+    -movflags +faststart -f mp4 "$OUT"
+fi
+echo "Done: $OUT"
