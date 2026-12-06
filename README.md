@@ -2,9 +2,9 @@
 
 Merge a folder of per-chapter MP3s into a single chapterized `.m4b` audiobook.
 
-Made for DRM-free audiobooks sold as one-MP3-per-chapter (e.g. from
-[Cory Doctorow's store](https://craphound.com/shop/)), for use with Apple
-Books, Audiobookshelf, or any player that understands m4b chapters.
+Made for DRM-free audiobooks sold as one-MP3-per-chapter (as some authors'
+own stores sell them), for use with Apple Books, Audiobookshelf, or any
+player that understands m4b chapters.
 
 ## What it does
 
